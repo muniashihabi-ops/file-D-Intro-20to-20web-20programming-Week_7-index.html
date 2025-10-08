@@ -1,0 +1,348 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Phaser 3 — Top‑Down Shooter Collectathon</title>
+  <script src="https://cdn.jsdelivr.net/npm/phaser@3.60.0/dist/phaser.min.js"></script>
+  <style>
+    html, body { height: 100%; margin: 0; background:#0e0f15; }
+    #game { width: 100%; height: 100%; }
+    .hud { position: absolute; left: 12px; top: 12px; color: #fff; font: 14px/1.4 system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif; z-index: 10; }
+    .hud .pill { display:inline-block; background:#111827; border:1px solid #1f2937; border-radius: 999px; padding:6px 10px; margin-right:8px; box-shadow: 0 0 0 1px rgba(255,255,255,0.04) inset; }
+    .help { position:absolute; right:12px; bottom:12px; color:#d1d5db; background:#111827; border:1px solid #1f2937; border-radius:12px; padding:10px 12px; max-width: 360px; z-index:10; }
+    .help kbd{ background:#1f2937; padding:2px 6px; border-radius:6px; }
+    .overlay { position:absolute; inset:0; display:none; align-items:center; justify-content:center; background:rgba(0,0,0,0.65); color:#fff; z-index:20; text-align:center; }
+    .overlay.show { display:flex; }
+    .modal { background:#0b1020; border:1px solid #1f2937; padding:24px; border-radius:16px; max-width:520px; }
+    .btn { display:inline-block; margin-top:12px; padding:10px 14px; background:#2563eb; color:#fff; border-radius:10px; cursor:pointer; user-select:none; }
+  </style>
+</head>
+<body>
+  <div id="game"></div>
+  <div class="hud" id="hud">
+    <span class="pill" id="score">Score: 0</span>
+    <span class="pill" id="lives">Lives: 3</span>
+    <span class="pill" id="remaining">Enemies: 0 | Items: 0</span>
+  </div>
+  <div class="help">
+    Move with <kbd>WASD</kbd> or <kbd>Arrow Keys</kbd> · Dash with <kbd>Shift</kbd><br/>
+    Aim with mouse, shoot with <kbd>Left Click</kbd> or <kbd>Space</kbd> · Pause with <kbd>P</kbd>
+  </div>
+  <div class="overlay" id="overlay">
+    <div class="modal">
+      <h2 id="title">Paused</h2>
+      <p id="message">Press Continue to keep playing.</p>
+      <div class="btn" id="resume">Continue</div>
+    </div>
+  </div>
+
+<script>
+(() => {
+  const W = 1280, H = 720; // viewport size
+  const WORLD_W = 2000, WORLD_H = 2000; // world bounds
+
+  const config = {
+    type: Phaser.AUTO,
+    parent: 'game',
+    width: W,
+    height: H,
+    backgroundColor: '#0b0f1a',
+    physics: { default: 'arcade', arcade: { gravity: { y: 0 }, debug: false } },
+    scene: { preload, create, update }
+  };
+
+  let game = new Phaser.Game(config);
+
+  // DOM HUD refs
+  const scoreEl = document.getElementById('score');
+  const livesEl = document.getElementById('lives');
+  const remainingEl = document.getElementById('remaining');
+  const overlay = document.getElementById('overlay');
+  const resumeBtn = document.getElementById('resume');
+  const titleEl = document.getElementById('title');
+  const messageEl = document.getElementById('message');
+
+  // Game state
+  let score = 0;
+  let lives = 3;
+
+  // Utility: generate simple textures with Graphics so there are no external assets
+  function makeCircleTexture(scene, key, radius, fill) {
+    const g = scene.add.graphics();
+    g.fillStyle(fill, 1);
+    g.fillCircle(radius, radius, radius);
+    g.generateTexture(key, radius*2, radius*2);
+    g.destroy();
+  }
+  function makeRectTexture(scene, key, w, h, fill, stroke) {
+    const g = scene.add.graphics();
+    g.fillStyle(fill, 1);
+    g.fillRoundedRect(0, 0, w, h, Math.min(12, Math.min(w,h)/3));
+    if (stroke) { g.lineStyle(2, stroke, 1).strokeRoundedRect(1,1,w-2,h-2,Math.min(12, Math.min(w,h)/3)); }
+    g.generateTexture(key, w, h);
+    g.destroy();
+  }
+  function makeTriangleTexture(scene, key, size, fill) {
+    const g = scene.add.graphics();
+    g.fillStyle(fill, 1);
+    g.beginPath();
+    g.moveTo(size/2, 0);
+    g.lineTo(size, size);
+    g.lineTo(0, size);
+    g.closePath();
+    g.fillPath();
+    g.generateTexture(key, size, size);
+    g.destroy();
+  }
+
+  let cursors, keys, player, bullets, enemies, items, walls, particles;
+  let lastShotAt = 0;
+
+  function preload() {}
+
+  function create() {
+    // Background grid for a nicer look
+    const grid = this.add.grid(WORLD_W/2, WORLD_H/2, WORLD_W, WORLD_H, 64, 64, 0x0e1429, 0.35, 0x0e1429, 0.25);
+
+    // Create textures
+    makeRectTexture(this, 'player', 36, 36, 0x60a5fa, 0x93c5fd);
+    makeRectTexture(this, 'enemy', 34, 34, 0xef4444, 0xfca5a5);
+    makeCircleTexture(this, 'coin', 10, 0xf59e0b);
+    makeTriangleTexture(this, 'gem', 26, 0x34d399);
+    makeRectTexture(this, 'bullet', 10, 4, 0xf8fafc);
+    makeRectTexture(this, 'wall', 120, 32, 0x1f2937, 0x374151);
+
+    // Physics groups
+    bullets = this.physics.add.group({ classType: Phaser.Physics.Arcade.Image, maxSize: 40, runChildUpdate: true });
+    enemies = this.physics.add.group();
+    items = this.physics.add.group();
+    walls = this.physics.add.staticGroup();
+
+    // Build some walls/obstacles
+    const wallLayout = [
+      { x: 400, y: 300, w: 500, h:32 },
+      { x: 1400, y: 450, w: 500, h:32 },
+      { x: 900, y: 900, w: 32, h:500 },
+      { x: 1500, y: 1200, w: 420, h:32 },
+      { x: 500, y: 1400, w: 32, h:500 },
+      { x: 1200, y: 700, w: 32, h:420 }
+    ];
+    wallLayout.forEach(w => {
+      makeRectTexture(this, `wall_${w.w}x${w.h}`, w.w, w.h, 0x111827, 0x374151);
+      const block = walls.create(w.x, w.y, `wall_${w.w}x${w.h}`).refreshBody();
+    });
+
+    // Player
+    player = this.physics.add.image(WORLD_W/2, WORLD_H/2, 'player');
+    player.setCollideWorldBounds(true);
+    player.setDamping(true).setDrag(0.002).setMaxVelocity(300);
+
+    // Camera
+    this.cameras.main.setBounds(0,0,WORLD_W,WORLD_H);
+    this.cameras.main.startFollow(player, true, 0.1, 0.1);
+
+    // Enemies (patrolling squares)
+    const enemySpawns = [
+      { x: 300, y: 300 }, { x: 1600, y: 400 }, { x: 300, y: 1600 }, { x: 1700, y: 1500 },
+      { x: 1400, y: 1200 }, { x: 700, y: 700 }
+    ];
+    enemySpawns.forEach(s => spawnEnemy(this, s.x, s.y));
+
+    // Collectibles: coins (10 pts) and gems (25 pts)
+    Phaser.Utils.Array.NumberArray(0, 24).forEach(i => {
+      const x = Phaser.Math.Between(80, WORLD_W-80);
+      const y = Phaser.Math.Between(80, WORLD_H-80);
+      const isGem = Math.random() < 0.35;
+      const key = isGem ? 'gem' : 'coin';
+      const item = items.create(x, y, key);
+      item.setCircle(key==='coin'?10:0, 0, 0);
+      item.setData('points', isGem?25:10);
+      item.setData('kind', key);
+      item.setImmovable(true);
+    });
+
+    // Inputs
+    cursors = this.input.keyboard.createCursorKeys();
+    keys = this.input.keyboard.addKeys({ W: 'W', A: 'A', S: 'S', D: 'D', SPACE: 'SPACE', SHIFT: 'SHIFT', P: 'P' });
+
+    this.input.on('pointerdown', () => tryShoot(this));
+    this.input.keyboard.on('keydown-SPACE', () => tryShoot(this));
+
+    // Colliders
+    this.physics.add.collider(player, walls);
+    this.physics.add.collider(enemies, walls, enemyBounce, null, this);
+    this.physics.add.collider(enemies, enemies);
+    this.physics.add.overlap(player, items, collectItem, null, this);
+    this.physics.add.overlap(player, enemies, hitPlayer, null, this);
+    this.physics.add.overlap(bullets, enemies, bulletHitEnemy, null, this);
+    this.physics.add.collider(bullets, walls, (b)=>b.destroy());
+
+    // Particles for tiny effects
+    particles = this.add.particles(0,0,'coin');
+
+    // Pause UI
+    keys.P.on('down', () => togglePause(this));
+    resumeBtn.addEventListener('click', () => togglePause(this, true));
+
+    // World bounds
+    this.physics.world.setBounds(0,0,WORLD_W,WORLD_H);
+
+    updateHUD();
+  }
+
+  function update(time, delta) {
+    if (!player.active) return;
+
+    const speed = keys.SHIFT.isDown ? 330 : 220;
+    const vx = (Number(cursors.left.isDown || keys.A.isDown) * -1 + Number(cursors.right.isDown || keys.D.isDown)) * speed;
+    const vy = (Number(cursors.up.isDown || keys.W.isDown) * -1 + Number(cursors.down.isDown || keys.S.isDown)) * speed;
+    player.setVelocity(vx, vy);
+
+    // face mouse
+    const pointer = this.input.activePointer;
+    const angle = Phaser.Math.Angle.Between(player.x, player.y, pointer.worldX, pointer.worldY);
+    player.setRotation(angle);
+
+    // light breathing scale
+    const s = 1 + Math.sin(this.time.now/600) * 0.02;
+    player.setScale(s);
+
+    // simple enemy seeking
+    enemies.children.iterate((e) => {
+      if (!e || !e.active) return;
+      const dist = Phaser.Math.Distance.Between(e.x, e.y, player.x, player.y);
+      const maxSpeed = 100;
+      if (dist < 400) {
+        this.physics.moveToObject(e, player, 120);
+      } else {
+        // slight wander
+        if (Phaser.Math.Between(0,1000) < 6) {
+          e.setVelocity(Phaser.Math.Between(-maxSpeed, maxSpeed), Phaser.Math.Between(-maxSpeed, maxSpeed));
+        }
+      }
+    });
+
+    // Win condition
+    if (items.countActive(true) === 0 && enemies.countActive(true) === 0) {
+      endGame(this, true);
+    }
+  }
+
+  function spawnEnemy(scene, x, y) {
+    const e = enemies.create(x, y, 'enemy');
+    e.setCollideWorldBounds(true);
+    e.setBounce(1,1);
+    e.setVelocity(Phaser.Math.Between(-120,120), Phaser.Math.Between(-120,120));
+    e.setData('hp', 2);
+  }
+
+  function tryShoot(scene) {
+    const now = scene.time.now;
+    if (now - lastShotAt < 180) return;
+    lastShotAt = now;
+
+    const pointer = scene.input.activePointer;
+    const b = bullets.get(player.x, player.y, 'bullet');
+    if (!b) return;
+    b.setActive(true).setVisible(true);
+    scene.physics.add.existing(b);
+    b.body.allowGravity = false;
+    b.setAngle(Phaser.Math.RadToDeg(player.rotation));
+    const speed = 520;
+    const angle = Phaser.Math.Angle.Between(player.x, player.y, pointer.worldX, pointer.worldY);
+    b.setVelocity(Math.cos(angle)*speed, Math.sin(angle)*speed);
+
+    // auto destroy after time
+    scene.time.delayedCall(1200, () => b.destroy());
+  }
+
+  function bulletHitEnemy(bullet, enemy) {
+    bullet.destroy();
+    let hp = enemy.getData('hp') || 1;
+    hp -= 1;
+    enemy.setData('hp', hp);
+    poof(this, enemy.x, enemy.y, 0xef4444);
+    if (hp <= 0) {
+      enemy.disableBody(true, true);
+      addScore(50);
+      updateHUD();
+    }
+  }
+
+  function collectItem(player, item) {
+    item.disableBody(true, true);
+    poof(this, item.x, item.y, item.getData('kind')==='gem'?0x34d399:0xf59e0b);
+    addScore(item.getData('points')||0);
+    updateHUD();
+  }
+
+  function hitPlayer(playerSprite, enemy) {
+    // brief invulnerability
+    if (playerSprite.getData('iFrames')) return;
+    lives -= 1;
+    updateHUD();
+    poof(this, playerSprite.x, playerSprite.y, 0x60a5fa);
+    playerSprite.setTint(0x93c5fd);
+    playerSprite.setData('iFrames', true);
+    this.time.delayedCall(800, () => { playerSprite.clearTint(); playerSprite.setData('iFrames', false); });
+    if (lives <= 0) {
+      endGame(this, false);
+    }
+  }
+
+  function enemyBounce(enemy) {
+    // chance to change direction on wall hit
+    if (Phaser.Math.Between(0, 10) < 5) {
+      enemy.setVelocity(Phaser.Math.Between(-140,140), Phaser.Math.Between(-140,140));
+    }
+  }
+
+  function addScore(v) { score += v; }
+
+  function updateHUD() {
+    scoreEl.textContent = `Score: ${score}`;
+    livesEl.textContent = `Lives: ${lives}`;
+    remainingEl.textContent = `Enemies: ${enemies.countActive(true)} | Items: ${items.countActive(true)}`;
+  }
+
+  function poof(scene, x, y, color) {
+    const p = scene.add.particles(x,y,'coin');
+    const emitter = p.createEmitter({
+      speed: { min: 40, max: 180 },
+      quantity: 8,
+      lifespan: 380,
+      scale: { start: 0.6, end: 0 },
+      tint: color,
+      rotate: { min: 0, max: 360 }
+    });
+    scene.time.delayedCall(400, () => p.destroy());
+  }
+
+  function togglePause(scene, forceHide=false) {
+    const paused = scene.physics.world.isPaused;
+    if (paused || forceHide) {
+      scene.physics.world.isPaused = false;
+      overlay.classList.remove('show');
+    } else {
+      scene.physics.world.isPaused = true;
+      titleEl.textContent = 'Paused';
+      messageEl.textContent = 'Take a breather. Collect all items and defeat all enemies to win!';
+      overlay.classList.add('show');
+    }
+  }
+
+  function endGame(scene, didWin) {
+    scene.physics.world.isPaused = true;
+    overlay.classList.add('show');
+    titleEl.textContent = didWin ? 'You Win! 🎉' : 'Game Over ☠️';
+    messageEl.innerHTML = didWin
+      ? `Final score: <b>${score}</b><br/>You collected all items and cleared the arena!`
+      : `Final score: <b>${score}</b><br/>Better luck next time.`;
+    resumeBtn.textContent = 'Restart';
+    resumeBtn.onclick = () => { overlay.classList.remove('show'); location.reload(); };
+  }
+})();
+</script>
+</body>
+</html>
